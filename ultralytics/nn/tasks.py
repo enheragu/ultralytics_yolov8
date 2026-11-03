@@ -73,6 +73,12 @@ class BaseModel(nn.Module):
         Returns:
             (torch.Tensor): The last output of the model.
         """
+        # EEHA 2026-11-03 - Split models (FilterInputDetach gates) built after this date do not run the stream of a
+        #   modality on the samples that lack it (see _predict_once_split).
+        if getattr(self, 'skip_absent_modality', False) and not profile:
+            keep = self._modality_keep(x)
+            if keep is not None:
+                return self._predict_once_split(x, keep, visualize)
         y, dt = [], []  # outputs
         for m in self.model:
             if m.f != -1:  # if not from previous layer
@@ -98,6 +104,81 @@ class BaseModel(nn.Module):
             if visualize:
                 feature_visualization(x, m.type, m.i, save_dir=visualize)
         return x
+
+    def _modality_keep(self, x):
+        """
+        EEHA 2026-11-03 - Per-sample presence of each input modality of a split model.
+
+        A modality is absent from a sample when all its channels are ~0 (same margin as FilterInputDetach). A sample
+        with every channel ~0 (the zero tensors used for strides, FLOPs and warmup) counts as carrying every modality,
+        so it keeps the plain forward.
+
+        Returns:
+            (dict | None): {modality channels: bool mask [B]} if some sample lacks a modality, else None.
+        """
+        nonzero = x.abs() >= 1e-6
+        blank = ~nonzero.flatten(1).any(1)
+        keep = {c: nonzero[:, list(c)].flatten(1).any(1) | blank
+                for c in {tuple(m.channels) for m in self.model if type(m) is FilterInput}}
+        return None if all(k.all() for k in keep.values()) else keep
+
+    def _modality_streams(self):
+        """EEHA 2026-11-03 - {layer index: modality channels} for every layer of each input stream of a split model,
+        from its FilterInput entry to its FilterInputDetach gates (both included)."""
+        streams = {}
+        for m in self.model:
+            if type(m) is FilterInput:
+                streams[m.i] = tuple(m.channels)
+                continue
+            f = [m.f[0]] if isinstance(m, FilterInputDetach) else ([m.f] if isinstance(m.f, int) else m.f)
+            owners = {streams.get(m.i - 1 if j == -1 else j) for j in f}
+            if len(owners) == 1 and None not in owners:
+                streams[m.i] = owners.pop()
+        return streams
+
+    def _predict_once_split(self, x, keep, visualize=False):
+        """
+        EEHA 2026-11-03 - Forward of a split model when some sample lacks a modality.
+
+        Each stream runs only on the samples that carry its modality, so its BatchNorm statistics never see the
+        all-zero input of a missing modality and it gets no gradient from those samples. The gates hand zeros to the
+        fusion layers for those samples, in training and in inference alike. Inside a stream a gate passes the stream
+        batch through, so the next stream layer keeps working on the same samples. A stream with no sample runs on an
+        empty batch without gradient, only to give the gates their output shape.
+
+        Args:
+            x (torch.Tensor): The input tensor to the model.
+            keep (dict): Output of _modality_keep.
+            visualize (bool): Save the feature maps of the model if True, defaults to False.
+
+        Returns:
+            (torch.Tensor): The last output of the model.
+        """
+        streams = self._modality_streams()
+        y, ys = [], []  # saved outputs as the fusion layers / the stream layers see them (they differ only at gates)
+        full = sub = x
+        for m in self.model:
+            c = streams.get(m.i)
+            src, x = (ys, sub) if c else (y, full)
+            if m.f != -1:  # if not from previous layer
+                x = src[m.f] if isinstance(m.f, int) else [x if j == -1 else src[j] for j in m.f]
+            if isinstance(m, FilterInputDetach):
+                sub = x[0]
+                if keep[c].all():
+                    full = sub
+                else:
+                    full = sub.new_zeros((len(keep[c]), *sub.shape[1:]))
+                    full[keep[c]] = sub
+            else:
+                if type(m) is FilterInput and c:
+                    x = x[keep[c]]  # stream entry: only the samples that carry this modality
+                with torch.set_grad_enabled(torch.is_grad_enabled() and (not c or bool(keep[c].any()))):
+                    full = sub = m(x)
+            y.append(full if m.i in self.save else None)  # save output
+            ys.append(sub if m.i in self.save else None)
+            if visualize:
+                feature_visualization(full, m.type, m.i, save_dir=visualize)
+        return full
 
     def _predict_augment(self, x):
         """Perform augmentations on input image x and return augmented inference."""
@@ -245,6 +326,10 @@ class DetectionModel(BaseModel):
         self.model, self.save = parse_model(deepcopy(self.yaml), ch=ch, verbose=verbose)  # model, savelist
         self.names = {i: f'{i}' for i in range(self.yaml['nc'])}  # default names dict
         self.inplace = self.yaml.get('inplace', True)
+        # EEHA 2026-11-03 - Split models skip the stream of a modality that a sample lacks (see _predict_once_split).
+        #   Set only when a model is built, so checkpoints trained before this change keep their original forward.
+        if any(isinstance(m, FilterInputDetach) for m in self.model):
+            self.skip_absent_modality = True
 
         # Build strides
         m = self.model[-1]  # Detect()
