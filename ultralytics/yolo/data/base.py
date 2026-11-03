@@ -2,6 +2,7 @@
 
 import glob
 import math
+import time
 import os
 import random
 from copy import deepcopy
@@ -72,6 +73,12 @@ class BaseDataset(Dataset):
         self.prefix = prefix
         self.fraction = fraction
         self.im_files, self.im_files_folder = self.get_img_files(self.img_path)        
+        # EEHA (A-01, 2026-11-02): in split-training datasets the absent modality of the single-modality folders stays
+        #   exactly zero after augmentation (mosaic fill and border values leave 114 in it); tensor order [lwir, r, g, b].
+        absent_of = {"4ch_visible": [0], "4ch_lwir": [1, 2, 3]}
+        self.absent_channels = {i: absent_of[os.path.basename(k.rstrip(os.sep))] for k, idxs in self.im_files_folder.items()
+                                for i in idxs if os.path.basename(k.rstrip(os.sep)) in absent_of} \
+            if self.augment and self.ch == 4 else {}
         self.labels = self.get_labels()
         self.update_labels(include_class=classes)  # single_cls and include_class
         self.ni = len(self.labels)  # number of images
@@ -117,6 +124,11 @@ class BaseDataset(Dataset):
                 else:
                     raise FileNotFoundError(f'{self.prefix}{p} does not exist')
             im_files = sorted(x.replace('/', os.sep) for x in f if x.split('.')[-1].lower() in IMG_FORMATS)
+            # EEHA: with cache='disk' YOLO writes X.npy next to every X.<img>; 'npy' is in IMG_FORMATS for numpy datasets,
+            # so those cache files were listed as extra images from the 2nd run on (2N train/val). Drop an .npy whose
+            # sibling image with the same stem is also listed: it is a cache artifact, not a dataset image.
+            _img_stems = {os.path.splitext(x)[0] for x in im_files if not x.lower().endswith('.npy')}
+            im_files = [x for x in im_files if not (x.lower().endswith('.npy') and os.path.splitext(x)[0] in _img_stems)]
             # self.img_files = sorted([x for x in f if x.suffix[1:].lower() in IMG_FORMATS])  # pathlib
             assert im_files, f'{self.prefix}No images found'
         except Exception as e:
@@ -165,18 +177,32 @@ class BaseDataset(Dataset):
         """Loads 1 image from dataset index 'i', returns (im, resized hw)."""
         im, f, fn, fnz = self.ims[i], self.im_files[i], self.npy_files[i], self.npz_files[i]
         if im is None:  # not cached in RAM
-            if fn.exists():  # load npy
-                im = np.load(fn) ## EEHA load only requested channel num
-                if len(im.shape) > 2:
-                    im = im[:,:,:self.ch]
-            elif fnz.exists():
-                im = np.load(fnz)["image"] ## EEHA load only requested channel num
-                if len(im.shape) > 2:
-                    im = im[:,:,:self.ch]
-            else:  # read image
-                im = cv2.imread(f)  # BGR
-                if im is None:
-                    raise FileNotFoundError(f'Image Not Found {f}')
+            # EEHA: reintento ante lecturas TRANSITORIAS malas (Bad CRC-32 / BadZipFile de np.load)
+            # que aparecen bajo carga alta de I/O en las fusiones npz (cache disco): el fichero esta
+            # OK, la re-lectura funciona (verificado: 10/10 OK tras un fallo). Solo se reintenta la
+            # CARGA; FileNotFoundError (fichero real ausente) NO se reintenta. Si tras los intentos
+            # sigue fallando, se propaga (corrupcion real). Sin esto, un CRC transitorio tumba el item.
+            for _rd_try in range(4):
+                try:
+                    if fn.exists():  # load npy
+                        im = np.load(fn) ## EEHA load only requested channel num
+                        if len(im.shape) > 2:
+                            im = im[:,:,:self.ch]
+                    elif fnz.exists():
+                        im = np.load(fnz)["image"] ## EEHA load only requested channel num
+                        if len(im.shape) > 2:
+                            im = im[:,:,:self.ch]
+                    else:  # read image
+                        im = cv2.imread(f)  # BGR
+                        if im is None:
+                            raise FileNotFoundError(f'Image Not Found {f}')
+                    break
+                except FileNotFoundError:
+                    raise
+                except Exception:
+                    if _rd_try == 3:
+                        raise
+                    time.sleep(0.3)
             h0, w0 = im.shape[:2]  # orig hw
             r = self.imgsz / max(h0, w0)  # ratio
             if r != 1:  # if sizes are not equal
@@ -271,7 +297,11 @@ class BaseDataset(Dataset):
 
     def __getitem__(self, index):
         """Returns transformed label information for given index."""
-        return self.transforms(self.get_image_and_label(index))
+        label = self.transforms(self.get_image_and_label(index))
+        absent = self.absent_channels.get(index)  # EEHA (A-01): absent modality of split-training samples stays zero
+        if absent:
+            label["img"][absent] = 0
+        return label
 
     def get_image_and_label(self, index):
         """Get and return label information from the dataset."""

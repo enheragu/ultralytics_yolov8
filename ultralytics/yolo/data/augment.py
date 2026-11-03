@@ -1,6 +1,7 @@
 # Ultralytics YOLO 🚀, AGPL-3.0 license
 
 import math
+import os
 import random
 from copy import deepcopy
 
@@ -74,6 +75,16 @@ class Compose:
         return format_string
 
 
+def split_variant_folders(dataset):
+    """EEHA (A-01, 2026-11-02): {image file: folder} for split-training datasets, i.e. those with modality-variant
+    folders (4ch_visible / 4ch_lwir), so that mosaic tiles come from the folder of the main image and a single-modality
+    sample stays single-modality; {} for any other dataset, which keeps the original mosaic."""
+    folders = getattr(dataset, "im_files_folder", None) or {}
+    if not any(os.path.basename(k.rstrip(os.sep)) in ("4ch_visible", "4ch_lwir") for k in folders):
+        return {}
+    return {dataset.im_files[i]: k for k, idxs in folders.items() for i in idxs}
+
+
 class BaseMixTransform:
     """This implementation is from mmyolo."""
 
@@ -88,7 +99,7 @@ class BaseMixTransform:
             return labels
 
         # Get index of one or three other images
-        indexes = self.get_indexes()
+        indexes = self.get_indexes(labels=labels) if isinstance(self, Mosaic) else self.get_indexes()  # EEHA (A-01)
         if isinstance(indexes, int):
             indexes = [indexes]
 
@@ -137,9 +148,14 @@ class Mosaic(BaseMixTransform):
         self.imgsz = imgsz
         self.border = (-imgsz // 2, -imgsz // 2)  # width, height
         self.n = n
+        self.folder_of = split_variant_folders(dataset)  # EEHA (A-01): {} unless split-training dataset
 
-    def get_indexes(self, buffer=True):
+    def get_indexes(self, buffer=True, labels=None):
         """Return a list of random indexes from the dataset."""
+        if self.folder_of and labels is not None:  # EEHA (A-01): tiles from the folder (modality variant) of the main image
+            folder = self.folder_of[labels["im_file"]]
+            same = [i for i in self.dataset.buffer if self.folder_of[self.dataset.im_files[i]] == folder] if buffer else []
+            return random.choices(same or self.dataset.im_files_folder[folder], k=self.n - 1)
         if buffer:  # select images from buffer
             return random.choices(list(self.dataset.buffer), k=self.n - 1)
         else:  # select any images
