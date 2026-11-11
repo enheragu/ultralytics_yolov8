@@ -75,10 +75,12 @@ class BaseDataset(Dataset):
         self.im_files, self.im_files_folder = self.get_img_files(self.img_path)        
         # EEHA (A-01, 2026-11-02): in split-training datasets the absent modality of the single-modality folders stays
         #   exactly zero after augmentation (mosaic fill and border values leave 114 in it); tensor order [lwir, r, g, b].
+        # EEHA (2026-11-11): also without augmentation, so that the single-modality test sets (4ch_visible / 4ch_lwir)
+        #   keep the absent modality at zero after the letterbox border, which is 114 in the first three channels.
         absent_of = {"4ch_visible": [0], "4ch_lwir": [1, 2, 3]}
         self.absent_channels = {i: absent_of[os.path.basename(k.rstrip(os.sep))] for k, idxs in self.im_files_folder.items()
                                 for i in idxs if os.path.basename(k.rstrip(os.sep)) in absent_of} \
-            if self.augment and self.ch == 4 else {}
+            if self.ch == 4 else {}
         self.labels = self.get_labels()
         self.update_labels(include_class=classes)  # single_cls and include_class
         self.ni = len(self.labels)  # number of images
@@ -298,7 +300,7 @@ class BaseDataset(Dataset):
     def __getitem__(self, index):
         """Returns transformed label information for given index."""
         label = self.transforms(self.get_image_and_label(index))
-        absent = self.absent_channels.get(index)  # EEHA (A-01): absent modality of split-training samples stays zero
+        absent = self.absent_channels.get(index)  # EEHA (A-01): absent modality of single-modality samples stays zero
         if absent:
             label["img"][absent] = 0
         return label
